@@ -1,0 +1,21 @@
+# 打包产物（单文件超过 GitHub 100MB 限制，请走 Releases 发布）
+dist/
+build/
+release/
+*.exe
+*.zip
+
+# 渲染输出与个人作业
+out/
+out_ai/
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 本地密钥 / 配置（API Key 只保存在 %APPDATA%\HandwriteAISolver\config.json，绝不入库）
+config.json
+*.env
+.env*
+*secret*
+*apikey*

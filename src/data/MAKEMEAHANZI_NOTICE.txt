@@ -1,0 +1,2 @@
+Source: https://github.com/skishore/makemeahanzi (master/graphics.txt)
+Extracted character stroke medians only (no raw SVG outlines) for stroke_pen rendering.

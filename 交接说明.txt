@@ -1,0 +1,22 @@
+手写数学作业渲染器 · 交接包 v10
+打包时间：2026-12-08 22:10
+
+先读 README_先读我.md（5 分钟上手 + 验收标准）
+再看 技术文档_手写渲染原理.md（算法 + 参数 + 25 条踩坑）
+
+代码：src/handwrite_local.py（单文件，1221 行）
+成品：samples/v9_第1~3页.png + v9_实拍纸定稿.pdf
+对比：samples/整齐度对比.png、浓度对比_v8_v9.png
+
+跑起来：
+    python scripts/render_v9.py
+
+环境：pip install pillow numpy scipy scikit-image opencv-python
+字体纸张已附带，不需要联网。
+
+接手方优先看的三处：
+    1. handwrite_local.py 第 60~130 行 —— 全部可调常量
+    2. _pen_glyph_layer()      —— 符号重建核心
+    3. _draw_integral()        —— ∫ 的墨色对齐 + 个体差异
+
+已知残留问题见 README 第五节。
