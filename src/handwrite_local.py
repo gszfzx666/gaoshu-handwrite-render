@@ -658,6 +658,8 @@ def _char_w(ch, font, size, gel_style=False):
     if gel_style:
         if ch in SKIP_CHARS:
             return size * 0.02
+        if _is_zx_style() and ch in _NOTE_PATHS:
+            return size * _NOTE_PATHS[ch][0]
         if ch in _GEL_HAND_WIDTHS:
             return size * _GEL_HAND_WIDTHS[ch]
         if ch in SUBSUP:
@@ -1313,6 +1315,14 @@ def _draw_gel_integral_layer(size, target_h, rng, realism, ink, press=1.0):
         p_bot_peak = (w * rng.uniform(0.16, 0.26) - sl_x * 0.3, h * rng.uniform(0.95, 0.99))
         p_bot_end = (w * rng.uniform(0.02, 0.09) - sl_x * 0.3, h * rng.uniform(0.85, 0.91))
 
+    if _is_zx_style() and j:
+        # 上钩和下钩各自收放，中段随手腕偏斜。
+        lean = w * rng.uniform(-0.12, 0.14) * j
+        p_mid_hi = (p_mid_hi[0] + lean, p_mid_hi[1])
+        p_mid_lo = (p_mid_lo[0] - lean * 0.55, p_mid_lo[1])
+        p_bot_end = (p_bot_end[0] - w * rng.uniform(-0.04, 0.17) * j,
+                     p_bot_end[1] + h * rng.uniform(-0.02, 0.08) * j)
+        p_top_end = (p_top_end[0], p_top_end[1] + h * rng.uniform(-0.06, 0.04) * j)
     # 3 段连续光滑贝塞尔样条拼接
     pts_top = _cubic_bezier_pts(
         p_top_end,
@@ -1796,7 +1806,7 @@ def _paste_ink_multiply(dst_rgba, src_rgba, pos):
     dst_rgba.paste(Image.fromarray(res, 'RGBA'), (x0, y0))
 
 
-def _render_gel_poly_strokes(strokes, w, h, size, rng, realism, ink, base_r_mul=0.032, press=1.0):
+def _render_gel_poly_strokes(strokes, w, h, size, rng, realism, ink, base_r_mul=0.032, press=1.0, pen_motion=False):
     """用 4× 超采样圆笔沿多条控制点曲线绘制带人手力度不均（粗细+浓淡双变化）的 0.5mm 中性笔图层。"""
     SS = 4
     pad = 8
@@ -1806,6 +1816,7 @@ def _render_gel_poly_strokes(strokes, w, h, size, rng, realism, ink, base_r_mul=
     ld = ImageDraw.Draw(layer)
     base_r = max(1.0, size * base_r_mul * 0.86 * SS)
     j = min(1.0, max(0.0, realism))
+    variable = _is_zx_style() and j > 0
     for pts, r_start, r_end, closed_dot in strokes:
         if closed_dot is not None:
             cx, cy, rr = closed_dot
@@ -1817,8 +1828,14 @@ def _render_gel_poly_strokes(strokes, w, h, size, rng, realism, ink, base_r_mul=
             continue
         if len(pts) < 2:
             continue
-        # 4 节点人手力度剖面：保留稳健形状下的自然浓淡变化
-        p_knots = [max(0.80, min(1.14, press * rng.uniform(0.86, 1.10))) for _ in range(4)]
+        # 4 节点力度剖面
+        if variable:
+            # 笔尖着纸、行进、收笔时的受力不同，收笔不强制断墨。
+            p_knots = [max(0.63, min(1.42, press * k)) for k in
+                       (rng.uniform(0.84, 1.26), rng.uniform(0.82, 1.14),
+                        rng.uniform(0.86, 1.21), rng.uniform(0.68, 1.05))]
+        else:
+            p_knots = [max(0.80, min(1.14, press * rng.uniform(0.86, 1.10))) for _ in range(4)]
         dense = []
         for idx in range(len(pts) - 1):
             p0, p1 = pts[idx], pts[idx + 1]
@@ -1828,6 +1845,9 @@ def _render_gel_poly_strokes(strokes, w, h, size, rng, realism, ink, base_r_mul=
                 u = k / steps
                 dense.append((p0[0] + (p1[0] - p0[0]) * u, p0[1] + (p1[1] - p0[1]) * u))
         n_d = max(1, len(dense) - 1)
+        if pen_motion:
+            # 用落笔前后约一支笔尖宽度的方向变化近似减速，转折加压，出锋提笔。
+            reach = max(2, round(size * 0.13))
         for idx, (px0, py0) in enumerate(dense):
             u = idx / n_d
             kf = u * 3.0
@@ -1836,7 +1856,20 @@ def _render_gel_poly_strokes(strokes, w, h, size, rng, realism, ink, base_r_mul=
             p_eff = 1.0 + (p_u - 1.0) * j
             r_mid = r_start + (r_end - r_start) * u + 0.06 * math.sin(math.pi * u)
             r = base_r * r_mid * (0.94 + 0.10 * p_eff) * (0.96 + 0.08 * rng.random() * j)
-            a_st = int(max(168, min(255, 255 * (0.80 + 0.22 * p_eff))))
+            if pen_motion and j and n_d > 5:
+                x0, y0 = dense[max(0, idx - reach)]
+                x1, y1 = dense[min(n_d, idx + reach)]
+                ax, ay, bx, by = px0 - x0, py0 - y0, x1 - px0, y1 - py0
+                length = math.hypot(ax, ay) * math.hypot(bx, by)
+                turn = (1 - (ax * bx + ay * by) / length) if length > 0.01 else 0
+                down = (y1 - y0) / max(0.1, math.hypot(x1 - x0, y1 - y0))
+                taper = max(0, (u - 0.79) / 0.21) ** 2
+                r *= 1 + j * (0.13 * down + 0.17 * min(turn, 1.3) - 0.43 * taper)
+            if variable:
+                r *= 1.0 + (p_eff - 1.0) * (0.36 if size < 19 else 0.55)
+                a_st = int(max(180, min(255, 253 + 150 * (p_eff - 1.0))))
+            else:
+                a_st = int(max(168, min(255, 255 * (0.80 + 0.22 * p_eff))))
             px = (pad + px0) * SS
             py = (pad + py0) * SS
             ld.ellipse([px - r, py - r, px + r, py + r], fill=ink + (a_st,))
@@ -1844,6 +1877,106 @@ def _render_gel_poly_strokes(strokes, w, h, size, rng, realism, ink, base_r_mul=
     a = out_lay.split()[3].point(lambda v: min(255, int(255 * ((v / 255.0) ** 1.38))) if v > 0 else 0)
     out_lay.putalpha(a)
     return out_lay, pad
+
+
+# 速记字形。横向 0..10 对应字宽，纵向 0..10 对应大写字高，每条路径独立提笔。
+_NOTE_PATHS = {
+    '0': (0.45, [[(6,0),(2,2),(1,7),(3,10),(7,9),(9,4),(8,1),(5,0)]]),
+    '1': (0.30, [[(4,0),(5,5),(5,10)]]),
+    '2': (0.45, [[(0,2),(5,0),(8,1),(7,4),(1,10),(6,9),(10,9)]]),
+    '3': (0.44, [[(0,1),(8,0),(4,4),(9,5),(8,8),(4,10),(0,9)]]),
+    '4': (0.48, [[(5,0),(0,6),(10,6)],[(7,2),(7,10)]]),
+    '5': (0.45, [[(9,0),(2,1),(1,5),(6,4),(9,6),(6,9),(1,10)]]),
+    '6': (0.46, [[(8,0),(3,3),(1,8),(4,10),(8,9),(9,6),(6,5),(2,7)]]),
+    '7': (0.46, [[(0,1),(9,0),(6,4),(3,10)]]),
+    '8': (0.44, [[(6,0),(1,2),(8,7),(7,10),(2,10),(1,8),(9,2),(7,0),(5,0)]]),
+    '9': (0.44, [[(8,1),(4,0),(1,3),(2,5),(6,5),(9,1),(8,5),(5,10)]]),
+    'n': (0.50, [[(1,4),(1,10),(4,6),(8,4),(9,9),(10,10)]]),
+    'm': (0.68, [[(0,4),(0,10),(4,4),(4,10),(8,4),(9,9),(10,10)]]),
+    'u': (0.50, [[(1,4),(1,9),(4,10),(8,5),(8,9),(10,10)]]),
+    'd': (0.56, [[(7,6),(4,5),(1,8),(2,10),(6,8),(9,0),(8,6),(8,10)]]),
+    'x': (0.64, [[(0,4),(4,5),(7,7),(8,10)],[(10,2),(6,5),(-1,11)]]),
+    'e': (0.48, [[(1,7),(5,7),(9,5),(7,3),(2,5),(1,9),(4,10),(10,8)]]),
+    'y': (0.51, [[(0,3),(3,8),(7,7),(10,3),(6,11),(2,14),(-1,13)]]),
+    'v': (0.46, [[(0,3),(3,10),(9,3)]]),
+    'I': (0.42, [[(1,1),(9,0)],[(5,1),(4,10)],[(0,10),(9,10)]]),
+    'A': (0.61, [[(0,10),(6,0),(9,10)],[(1,7),(9,6)]]),
+    'B': (0.59, [[(1,1),(2,10)],[(1,2),(6,0),(8,2),(3,5),(8,5),(9,7),(5,9),(2,10)]]),
+    'D': (0.60, [[(1,1),(2,10)],[(1,1),(6,1),(9,4),(7,8),(2,10)]]),
+    'R': (0.59, [[(1,1),(2,10)],[(0,2),(5,0),(9,2),(6,5),(3,5),(10,10)]]),
+    'f': (0.44, [[(10,2),(7,0),(4,2),(3,10),(1,13),(-1,12)],[(0,6),(10,5)]]),
+    'i': (0.24, [[(4,4),(4,9),(7,10)],[(5,1),(6,1.5)]]),
+    'l': (0.27, [[(5,-1),(4,6),(4,10),(8,9)]]),
+    's': (0.40, [[(9,4),(4,4),(1,6),(8,8),(7,10),(0,10)]]),
+    'c': (0.40, [[(9,5),(6,4),(1,6),(1,9),(5,10),(10,8)]]),
+    'o': (0.42, [[(6,4),(1,6),(1,9),(5,10),(9,7),(8,4),(4,5)]]),
+    'a': (0.46, [[(8,5),(5,4),(1,7),(1,10),(5,9),(9,4),(8,9),(10,10)]]),
+    'r': (0.39, [[(1,4),(1,10),(4,6),(8,4),(10,5)]]),
+    't': (0.38, [[(5,1),(4,8),(6,10),(10,9)],[(0,5),(10,4)]]),
+    'C': (0.56, [[(10,2),(7,0),(2,2),(0,7),(3,10),(10,8)]]),
+    'N': (0.62, [[(0,10),(1,0),(4,5),(8,10),(9,0)]]),
+}
+
+
+# 同一人快写时的省笔与回锋。坐标同 _NOTE_PATHS，变体沿用原有字宽。
+_NOTE_ALTERNATES = {
+    'x': (
+        [[(-1,4),(3,4.6),(6,6),(7,10.5)],[(10,2.4),(7,4),(-1,11)]],
+        [[(0,3.5),(4,5),(8,10)],[(10,3),(6,5),(2,9),(-1,10)]],
+        [[(0,4),(4,5),(6,8),(9,9.5)],[(9,2),(6,5),(1,11.5)]]),
+    'd': ([[(8,5),(4,5),(1,8),(2,10),(6,8),(10,-1),(7,6),(7,10),(10,9)]],),
+    's': ([[(9,3),(3,4),(1,5.6),(7,8.8),(4,10),(0,10)]],),
+    'n': ([[(0,4),(1,9.8),(3,6),(7,4),(9,5),(8,9),(10,10)]],),
+    'a': ([[(9,4),(4,5),(1,9),(3,10),(8,6),(8,10),(11,9)]],),
+    '2': ([[(0,2),(5,0),(8,2),(6,5),(0,9.6),(4,9),(10,10)]],),
+    '3': ([[(0,1),(8,0),(3,4),(8,5),(7,8),(2,10)]],),
+    '1': ([[(0,2),(6,0),(5,10)]],),
+    'e': ([[(0,8),(6,6),(9,4),(6,3),(1,6),(2,10),(9,9)]],),
+    'C': ([[(9,1),(6,0),(1,5),(2,9),(6,10),(10,8)]],),
+}
+
+
+def _draw_note_letter(im, ch, x, y, size, rng, realism, ink, flow):
+    width, paths = _NOTE_PATHS[ch]
+    r = min(1.0, realism)
+    # 连写字母共享字高与倾角，微分项保留 d 的高出头。
+    run = flow.get('letter_run')
+    sc, sh, dy = run or (flow['sc'], flow['sh_lat'] + rng.uniform(0.01, 0.185),
+                         flow['phrase_y'] + flow['y_drift'])
+    scale = 1 + (sc - 1) * r
+    w = size * width * min(1.06, scale) * (0.93 + rng.uniform(-0.07, 0.07) * r)
+    spread = 0.055 if run else 0.115
+    h = size * 0.81 * scale * (1 + rng.uniform(-spread, spread) * r)
+    slant = (sh + rng.uniform(-0.035, 0.035)) * r
+    baseline = y + (dy * min(1, size / 28) + rng.uniform(-0.72, 0.72)) * r
+    if ch in _NOTE_ALTERNATES and rng.random() < (0.76 if ch == 'x' else 0.38) * r:
+        paths = rng.choice(_NOTE_ALTERNATES[ch])
+    strokes = []
+    for path in paths:
+        pts = []
+        for px, py in path:
+            u = w * (px / 10 + rng.uniform(-0.065, 0.065) * r)
+            v = h * (py / 10 + rng.uniform(-0.038, 0.038) * r)
+            pts.append((u + (0.7 * h - v) * slant, v))
+        strokes.append((_catmull_rom_pts(pts, 4), rng.uniform(0.86, 1.16),
+                        rng.uniform(0.53, 0.92), None))
+    # 快写 in、an 等组合时，偶尔从上一笔末端轻提至下一笔起点。
+    tail = flow.pop('exit_point', None)
+    if run and ch in 'nmr' and tail and size >= 20:
+        ex, ey = tail[0] - x, tail[1] - baseline + h
+        tx, ty = strokes[0][0][0]
+        if 0 < tx - ex < min(7, size * 0.32) and 0 < ey - ty < size * 0.65 and rng.random() < 0.53 * r:
+            bridge = [(ex, ey), (tx, ey * 0.7 + ty * 0.3), (tx, ty)]
+            strokes.insert(0, (_catmull_rom_pts(bridge, 4), 0.40, 0.30, None))
+    if run and ch in 'iau':
+        ex, ey = strokes[0][0][-1]
+        flow['exit_point'] = (x + ex, baseline - h + ey)
+    # 小号分母也要维持同一支笔的线宽。
+    radius = max(0.76, size * 0.031) * (1 + 0.18 * (flow['press'] - 1) * r)
+    layer, pad = _render_gel_poly_strokes(strokes, w, h * 1.4, size, rng, r, ink,
+                                         base_r_mul=radius / size, press=flow['press'], pen_motion=True)
+    _paste_ink_multiply(im, layer, (x - pad, baseline - h - pad))
+
 
 
 def _draw_gel_hand_symbol(im, ch, x, y, size, rng, realism, ink, flow=None):
@@ -1939,6 +2072,9 @@ def _draw_gel_hand_symbol(im, ch, x, y, size, rng, realism, ink, flow=None):
         return True
 
     if ch == '=':
+        if is_zx:
+            s *= 1 + rng.uniform(-0.21, 0.09) * j
+            y += rng.uniform(-0.07, 0.09) * s * j
         w = s * 0.62
         h = s * 0.44
         dy1 = h * 0.30 + rng.uniform(-0.6, 0.6) * j
@@ -2155,9 +2291,9 @@ def _step_hand_flow(flow, rng, realism=1.0):
         return flow
     r = min(1.0, max(0.0, realism))
     if _is_zx_style():
-        a = 0.56
+        a = 0.72
         b = 1.0 - a
-        flow['sc'] = max(0.82, min(1.22, a * flow['sc'] + b * rng.uniform(0.82, 1.22)))
+        flow['sc'] = max(0.82, min(1.22, a * flow['sc'] + b * rng.uniform(0.77, 1.28)))
         flow['ang_cjk'] = max(-1.5 * r, min(9.0 * r, a * flow['ang_cjk'] + b * rng.uniform(-1.5, 9.0) * r))
         flow['ang_lat'] = max(-4.5 * r, min(5.5 * r, a * flow['ang_lat'] + b * rng.uniform(-4.5, 5.5) * r))
         flow['sh_cjk'] = max(0.050 * r, min(0.155 * r, a * flow['sh_cjk'] + b * rng.uniform(0.050, 0.155) * r))
@@ -2165,12 +2301,19 @@ def _step_hand_flow(flow, rng, realism=1.0):
         flow['y_drift'] = max(-4.2 * r, min(4.2 * r, a * flow['y_drift'] + b * rng.uniform(-4.2, 4.2) * r))
         ttl = flow.get('phrase_ttl', 4) - 1
         if ttl <= 0:
-            flow['phrase_y'] = rng.uniform(-3.8, 3.8) * r
+            flow['phrase_target'] = rng.uniform(-5.2, 5.2) * r
             flow['phrase_ttl'] = rng.randint(3, 6)
         else:
             flow['phrase_ttl'] = ttl
+        flow['phrase_y'] += 0.38 * (flow.get('phrase_target', flow['phrase_y']) - flow['phrase_y'])
         flow['ink_drift'] = max(-16.0 * r, min(16.0 * r, a * flow['ink_drift'] + b * rng.uniform(-14.0, 14.0) * r))
-        flow['press'] = max(0.74, min(1.16, a * flow['press'] + b * rng.uniform(0.76, 1.14)))
+        # 以几笔为一组渐渐压实或提轻，避免逐字闪烁。
+        if flow.get('press_left', 0) <= 0:
+            flow['press_left'] = rng.randint(2, 5)
+            flow['press_goal'] = rng.triangular(0.68, 1.36, 1.02)
+        flow['press_left'] -= 1
+        flow['press'] += 0.54 * (flow['press_goal'] - flow['press']) + rng.uniform(-0.046, 0.046)
+        flow['press'] = max(0.72, min(1.30, flow['press']))
         return flow
     a = 0.72
     b = 1.0 - a
@@ -2214,6 +2357,11 @@ def _apply_glyph_hand_pressure(layer, rng, realism, press=1.0, is_cjk=False):
     rs = _np.random.default_rng(rng.randrange(1 << 30))
     noise = rs.normal(0.0, 0.045, (h, w)).astype(_np.float32)
     field = _np.clip(press * (1.0 + (gx * xx + gy * yy + q * xx * yy) * r) + noise * r, 0.72, 1.16)
+    if _is_zx_style():
+        # 字库笔画同样响应局部压力，保持细小部件的通透性。
+        alpha = arr[:, :, 3] / 255.0
+        delta = _np.clip(field + 0.6 * (press - 1) * r - 1, -0.32, 0.32)
+        arr[:, :, 3] = 255 * _np.clip(alpha + 1.75 * delta * alpha * (1 - alpha), 0, 1)
     arr[:, :, 3] = _np.clip(arr[:, :, 3] * field, 0.0, 255.0)
     arr[:, :, :3] = _np.clip(arr[:, :, :3] + (1.0 - field[:, :, None]) * 16.0, 0.0, 255.0)
     return Image.fromarray(arr.astype(_np.uint8), 'RGBA')
@@ -2351,6 +2499,38 @@ def _draw_hanzi_stroke_glyph(im, ch, x, y, size, rng, realism, ink, flow=None):
     return True
 
 
+def _shape_pen_mask(layer, ink, size, sx, sy, ang, shear, rng, realism, cjk):
+    """以实际字框中心为锚点，合并仿射与局部运笔变化，只插值一次。"""
+    import cv2
+    mask = _np.asarray(layer.getchannel('A'))
+    # 原字框左上留 7px，右下留 15px。输出改为对称留白。
+    w, h = layer.width - 22, layer.height - 22
+    theta = math.radians(ang)
+    c, sn = math.cos(theta), math.sin(theta)
+    pad = 5 + math.ceil((abs(sn) + abs(shear)) * max(w * sx, h * sy))
+    W, H = round(w * sx) + 2 * pad, round(h * sy) + 2 * pad
+    x = _np.arange(W, dtype=_np.float32)[None, :] - (W - 1) / 2
+    y = _np.arange(H, dtype=_np.float32)[:, None] - (H - 1) / 2
+    # 同一笔附近的位移连续，限制小字、上下标和扁平字的变形。
+    gen = _np.random.default_rng(rng.randrange(1 << 30))
+    amp = min(1.5, size * (0.042 if cjk else 0.021), min(w, h) * 0.055)
+    grid = gen.uniform(-1.6, 1.6, (4, 4, 3)).astype(_np.float32)
+    grid -= grid.mean(axis=(0, 1))
+    field = cv2.resize(grid, (W, H), interpolation=cv2.INTER_CUBIC)
+    r = min(1.0, realism)
+    v = y + field[:, :, 1] * (amp * r)
+    u = x + shear * v + field[:, :, 0] * (amp * r)
+    mx = (c * u - sn * v) / sx + (w - 1) / 2 + 7
+    my = (sn * u + c * v) / sy + (h - 1) / 2 + 7
+    a = cv2.remap(mask, mx, my, cv2.INTER_CUBIC).astype(_np.float32)
+    # 只调整笔锋边缘，保留实心笔画与字内空隙。
+    pressure = _np.clip(field[:, :, 2], -1.5, 1.5) * (0.44 * r)
+    a += pressure * a * (1.0 - a / 255.0)
+    out = Image.new('RGBA', (W, H), ink + (255,))
+    out.putalpha(Image.fromarray(a.astype(_np.uint8)))
+    return out, pad
+
+
 def _draw_glyph(im, ch, x, y, size, font, rng, realism, ink, bold=0.0, gel_style=False, flow=None):
     if ch in SKIP_CHARS:
         return
@@ -2360,6 +2540,17 @@ def _draw_glyph(im, ch, x, y, size, font, rng, realism, ink, bold=0.0, gel_style
     if gel_style and _is_cjk(ch) and _get_cjk_ctx().get('style') == 'stroke_pen':
         if _draw_hanzi_stroke_glyph(im, ch, x, y, size, rng, realism, ink, flow=flow):
             return
+    if gel_style and _is_zx_style() and ch in SUBSUP:
+        small = SUP_MAP.get(ch) or SUB_MAP.get(ch)
+        if small in _NOTE_PATHS:
+            # 上标跟随主字的提笔方向，留出交叉笔画上方的空白。
+            dy = -0.54 if ch in SUP else 0.23
+            _draw_note_letter(im, small, x, y + dy * size, max(9, size * 0.53),
+                              rng, realism, ink, flow or _new_hand_flow(rng, realism))
+            return
+    if gel_style and _is_zx_style() and ch in _NOTE_PATHS:
+        _draw_note_letter(im, ch, x, y, size, rng, realism, ink, flow or _new_hand_flow(rng, realism))
+        return
     if gel_style and ch in _GEL_HAND_WIDTHS and ch not in ('−', '-', '–'):
         if _draw_gel_hand_symbol(im, ch, x, y, size, rng, realism, ink, flow=flow):
             return
@@ -2443,9 +2634,9 @@ def _draw_glyph(im, ch, x, y, size, font, rng, realism, ink, bold=0.0, gel_style
                 sx = sc * rng.uniform(0.975, 1.025)
                 sy = sc * rng.uniform(0.975, 1.025)
                 if _is_zx_style():
-                    sx *= 0.91 * rng.uniform(0.91, 1.10)
-                    sy *= 1.05 * rng.uniform(0.91, 1.10)
-                    ang = fl['ang_cjk'] + rng.gauss(0, 1.8) * realism
+                    sx *= 0.88 * rng.uniform(0.89, 1.11)
+                    sy *= 1.12 * rng.uniform(0.90, 1.13)
+                    ang = fl['ang_cjk'] + rng.gauss(0, 3.6) * realism
                 else:
                     ang = fl['ang_cjk'] + rng.gauss(0, 0.45) * realism
                 sh = max(0.03, fl['sh_cjk'] + rng.gauss(0, 0.008) * realism)
@@ -2467,25 +2658,36 @@ def _draw_glyph(im, ch, x, y, size, font, rng, realism, ink, bold=0.0, gel_style
                 else:
                     ang = fl['ang_lat'] + rng.gauss(0, 0.40) * realism
                 sh = max(0.0, fl['sh_lat'] + rng.gauss(0, 0.008) * realism)
-            h_before = layer.height
-            layer = layer.resize((max(1, int(layer.width * sx)), max(1, int(layer.height * sy))), Image.BICUBIC)
-            if _is_cjk(ch):
-                # 汉字沿视觉中线居中（避免 一/二/之 这类扁平字悬在字头顶）
-                oy = -size * 0.42 - (layer.height - 14 * sy) * 0.5
-            elif not is_sub_or_sup:
-                # 拉丁/数字随 sy 微调基线锚点
-                oy *= sy
-            if abs(ang) > 0.35:
-                h_pre = layer.height
-                layer = layer.rotate(ang, resample=Image.BICUBIC, expand=True)
-                oy -= (layer.height - h_pre) * 0.5
-            layer, shear_ox = _shear_rgba(layer, sh)
-            if _PEN_OK and layer.width >= 8 and layer.height >= 8:
-                arr_l = _np.array(layer)
-                a_w = _mesh_warp(arr_l[:, :, 3], rng, sigma=min(0.26, max(0.14, size * 0.008)) * realism,
-                                 rows=2, cols=2, smooth=1.0, border_value=0.0, interp='linear')
-                arr_l[:, :, 3] = _np.clip(a_w, 0, 255).astype(_np.uint8)
-                layer = Image.fromarray(arr_l, 'RGBA')
+            if _PEN_OK and _is_zx_style():
+                layer, pad = _shape_pen_mask(layer, ink, size, sx, sy, ang, sh, rng, realism, _is_cjk(ch))
+                # 抵消粘贴时的固定边距，中文在原有前进宽度内居中。
+                x += 7 - pad
+                if _is_cjk(ch):
+                    advance = _char_w(ch, font, size, gel_style=True)
+                    x += (advance - layer.width + 2 * pad) * 0.5
+                    oy = 7 - size * 0.42 - layer.height * 0.5
+                else:
+                    oy = (oy if is_sub_or_sup else oy * sy) + 7 - pad
+            else:
+                h_before = layer.height
+                layer = layer.resize((max(1, int(layer.width * sx)), max(1, int(layer.height * sy))), Image.BICUBIC)
+                if _is_cjk(ch):
+                    # 汉字沿视觉中线居中（避免 一/二/之 这类扁平字悬在字头顶）
+                    oy = -size * 0.42 - (layer.height - 14 * sy) * 0.5
+                elif not is_sub_or_sup:
+                    # 拉丁/数字随 sy 微调基线锚点
+                    oy *= sy
+                if abs(ang) > 0.35:
+                    h_pre = layer.height
+                    layer = layer.rotate(ang, resample=Image.BICUBIC, expand=True)
+                    oy -= (layer.height - h_pre) * 0.5
+                layer, shear_ox = _shear_rgba(layer, sh)
+                if _PEN_OK and layer.width >= 8 and layer.height >= 8:
+                    arr_l = _np.array(layer)
+                    a_w = _mesh_warp(arr_l[:, :, 3], rng, sigma=min(0.26, max(0.14, size * 0.008)) * realism,
+                                     rows=2, cols=2, smooth=1.0, border_value=0.0, interp='linear')
+                    arr_l[:, :, 3] = _np.clip(a_w, 0, 255).astype(_np.uint8)
+                    layer = Image.fromarray(arr_l, 'RGBA')
         else:
             if _is_cjk(ch):
                 target_h = size * 0.92
@@ -2551,6 +2753,32 @@ def _wobbly_line(d, p0, p1, fill, width, rng, amp=1.2):
         y = p0[1] + (p1[1] - p0[1]) * u + rng.uniform(-amp, amp)
         pts.append((x, y))
     d.line(pts, fill=fill, width=width, joint='curve')
+
+
+def _cross_note_slip(im, x, y, w, h, fs, rng, realism, ink):
+    """短误笔用回环，长词用来回横划。"""
+    width = max(w + 0.12 * fs, 0.56 * fs)
+    height = max(h, fs * 0.54)
+    strokes = []
+    if width < fs or rng.random() < 0.52:
+        loops = rng.randint(2, 3) if width < fs else rng.randint(3, 4)
+        pts = []
+        for k in range(loops * 9 + 1):
+            t = k / (loops * 9)
+            a = t * loops * math.tau
+            v = 0.51 + math.sin(a) * rng.uniform(0.31, 0.49)
+            u = 0.19 + 0.62 * t + 0.18 * math.cos(a) - 0.23 * (v - 0.5)
+            pts.append((u * width, v * height))
+        strokes.append((_catmull_rom_pts(pts, 3), 1.03, 0.72, None))
+    else:
+        pts = [(0,0.55),(0.49,0.43),(1,0.36),(0.85,0.56),(0.08,0.66),(0.34,0.45),(0.95,0.54)]
+        strokes.append((_catmull_rom_pts([(u * width, (v + rng.uniform(-0.08,0.08)) * height)
+                                           for u,v in pts], 5), 0.91, 0.78, None))
+    strokes.append(([(0, height * 0.78), (width * 0.48, height * 0.55),
+                     (width, height * rng.uniform(0.10,0.38))], 1.04, 0.68, None))
+    lay, pad = _render_gel_poly_strokes(strokes, width, height, fs, rng, realism, ink,
+                                         base_r_mul=0.031, press=1.13)
+    _paste_ink_multiply(im, lay, (x + (w-width)/2 - pad, y + (h-height)/2 - pad))
 
 
 def _draw_gel_scribble_overlay(im, x, y, w, size, rng, realism, ink, compact=False):
@@ -2772,6 +3000,20 @@ def _draw_token(im, tok, x, yb, fs, rng, realism, ink_line, slope=0.0, gel_style
         adv = _draw_lim_2d(im, payload, x, yb, fs, rng, realism, ink_line, slope=slope, fixed_ink=fixed_ink, gel_style=gel_style)
     elif kind == 'cases':
         adv = _draw_cases_2d(im, payload, x, yb, fs, rng, realism, ink_line, slope=slope, fixed_ink=fixed_ink, gel_style=gel_style)
+    elif kind == 'note_slip':
+        _, mistaken = payload
+        # 隔离误笔，按实际墨迹范围划掉，避免越过相邻运算符。
+        scratch = Image.new('RGBA', (math.ceil(cw + fs), math.ceil(fs * 2.5)))
+        _draw_tokens_2d(scratch, mistaken, fs * 0.4, fs * 1.55, fs, rng, realism,
+                        ink_line, fixed_ink=ink, gel_style=True)
+        box = scratch.getbbox()
+        if box:
+            mark = scratch.crop(box)
+            left = x + 0.5 * (cw - mark.width)
+            top = yb - fs * 0.34 - mark.height * 0.5
+            _paste_ink_multiply(im, mark, (left, top))
+            _cross_note_slip(im, left, top, mark.width, mark.height, fs, rng, realism, ink)
+        adv = cw
     elif kind == 'scribble':
         _slip_s, sub_toks = payload
         sub_adv = _draw_tokens_2d(im, sub_toks, x, yb, fs, rng, realism, ink_line, slope=slope, fixed_ink=fixed_ink, gel_style=gel_style, flow=flow)
@@ -2793,7 +3035,7 @@ def _draw_token(im, tok, x, yb, fs, rng, realism, ink_line, slope=0.0, gel_style
 
 # ============ 2D 手写数学排版（竖式分式 / lim 下标 / 分段大括号） ============
 
-_FRAC_STOP_CH = set('=+<>,，。；：≤≥≠·!！?？{}')
+_FRAC_STOP_CH = set('→←↔⇒⇔=+<>,，。；：≤≥≠·!！?？{}')
 
 
 def _is_math_func_word(toks):
@@ -2852,7 +3094,7 @@ def _measure_tokens_2d(toks, fs):
             if (tok[0] == 'c' and nxt[0] == 'c'
                     and str(tok[1]).isalpha() and ord(str(tok[1])) < 128
                     and str(nxt[1]).isalpha() and ord(str(nxt[1])) < 128):
-                w -= fs * 0.025
+                w += fs * (0.075 if _is_zx_style() and tok[1] == 'd' else (0.01 if _is_zx_style() else -0.025))
             else:
                 w += gap
         if ta > asc:
@@ -2878,8 +3120,8 @@ def _draw_hand_hline(im, x0, y0, x1, y1, size, rng, realism, ink):
     dx, dy = x1 - x0, y1_tilted - y0
     seg_len = max(1.0, (dx * dx + dy * dy) ** 0.5)
     nx, ny = -dy / seg_len, dx / seg_len
-    bow = rng.uniform(-0.55, 0.55) * realism
-    base_r = max(1.0, size * 0.032 * SS)
+    bow = rng.uniform(-0.55, 0.55) * realism * (1.65 if _is_zx_style() else 1.0)
+    base_r = max(1.0, size * (0.028 if _is_zx_style() else 0.032) * SS)
     p_knots = [rng.uniform(0.86, 1.10) for _ in range(4)]
     steps = max(12, int(round(seg_len * 2.2)))
     for k in range(steps + 1):
@@ -2967,12 +3209,17 @@ def _draw_frac_2d(im, payload, x, yb, fs, rng, realism, ink_line, slope=0.0, fix
     tilt = (rng.uniform(-0.048, 0.022) if is_zx else (rng.uniform(-0.022, -0.002) if gel_style else rng.uniform(-0.014, 0.014))) * w * realism
     bar_l = x + fs * (rng.uniform(0.01, 0.07) if is_zx else 0.04)
     bar_r = x + w - fs * (rng.uniform(0.00, 0.08) if is_zx else 0.04)
-    _draw_hand_hline(im, bar_l, bar_y, bar_r, bar_y + tilt, fs, rng, realism, ink)
+    if is_zx:
+        tilt = max(-fs * 0.18, min(fs * 0.14, tilt * 2.1))
+        bar_l -= fs * rng.uniform(-0.05, 0.15) * realism
+        bar_r += fs * rng.uniform(-0.09, 0.07) * realism
+    start_y = bar_y - tilt / 2 if is_zx else bar_y
+    _draw_hand_hline(im, bar_l, start_y, bar_r, start_y + tilt, fs, rng, realism, ink)
     nx = x + (w - nw) * 0.5 + (rng.uniform(-4.5, 4.5) * realism if is_zx else 0.0)
     dx = x + (w - dw) * 0.5 + (rng.uniform(-4.5, 4.5) * realism if is_zx else 0.0)
     _draw_tokens_2d(im, num_toks, nx, num_y, sub_fs, rng, realism * 0.65, ink_line, slope=slope, fixed_ink=fixed_ink, gel_style=gel_style)
     _draw_tokens_2d(im, den_toks, dx, den_y, sub_fs, rng, realism * 0.65, ink_line, slope=slope, fixed_ink=fixed_ink, gel_style=gel_style)
-    return w
+    return w + (fs * 0.12 if gel_style and is_zx else 0)
 
 
 def _draw_lim_2d(im, payload, x, yb, fs, rng, realism, ink_line, slope=0.0, fixed_ink=None, gel_style=True):
@@ -3018,10 +3265,17 @@ def _draw_tokens_2d(im, toks, x, y_base, fs, rng, realism, ink_line, slope=0.0, 
     if flow is None and gel_style:
         flow = _new_hand_flow(rng, realism)
     top_row = (wave is not None)
-    zx_dy = (rng.uniform(-8.5, 7.5) if top_row else rng.uniform(-1.2, 1.2)) * realism if (is_zx and realism > 0) else 0.0
-    zx_tilt = rng.uniform(-0.020, 0.016) * realism if (is_zx and top_row and realism > 0) else 0.0
-    zx_amp = rng.uniform(3.2, 6.8) * realism if (is_zx and top_row and realism > 0) else 0.0
+    zx_dy = (rng.uniform(-8.5, 4.5) if top_row else rng.uniform(-1.2, 1.2)) * realism if (is_zx and realism > 0) else 0.0
+    zx_tilt = rng.uniform(-0.008, 0.006) * realism if (is_zx and top_row and realism > 0) else 0.0
+    zx_amp = rng.uniform(2.8, 6.3) * realism if (is_zx and top_row and realism > 0) else 0.0
     zx_phase = rng.uniform(0.0, 6.28) if (is_zx and top_row and realism > 0) else 0.0
+    # 停顿后重新落笔，短词内逐渐收紧。限制水平累计偏移，保留换行预算。
+    notebook = bool(wave and wave.get('notebook') and is_zx)
+    if notebook:
+        zx_dy *= 0.42
+        zx_amp *= 0.56
+    run_end = 0
+    offset = lift = pace = 0.0
     for idx, tok in enumerate(toks):
         if flow is not None:
             _step_hand_flow(flow, rng, realism)
@@ -3044,7 +3298,35 @@ def _draw_tokens_2d(im, toks, x, y_base, fs, rng, realism, ink_line, slope=0.0, 
             dx_line = cx - x
             yb = y_base + zx_dy + (slope + zx_tilt) * dx_line + zx_amp * math.sin(zx_phase + dx_line / 190.0) + rng.uniform(-0.35, 0.35) * realism
         eff_ink_line = ink_line + (flow['ink_drift'] if flow is not None else 0.0)
-        adv = _draw_token(im, tok, cx, yb, fs, rng, realism, eff_ink_line, slope=slope, gel_style=gel_style, fixed_ink=fixed_ink, flow=flow)
+        if is_zx and top_row and realism > 0:
+            prev = toks[idx-1] if idx else None
+            if idx == 0 or (prev[0] == 'c' and prev[1] in '，。,:：； =→'):
+                pace = rng.uniform(-0.047, 0.045)
+                lift = rng.uniform(-0.14, 0.12)
+                if idx:
+                    offset += rng.uniform(0.01, 0.16 if notebook else 0.39) * fs
+            elif tok[0] == 'c' and tok[1] not in SUBSUP:
+                offset += pace * fs if prev[0] == 'c' else 0
+                lift = 0.84 * lift + rng.uniform(-0.045, 0.045)
+            offset = max(-0.55 * fs, min(1.05 * fs, offset))
+            yb += fs * lift * realism * (0.60 if notebook else 1.0)
+        if is_zx and flow is not None and realism > 0:
+            if idx >= run_end:
+                flow.pop('letter_run', None)
+                flow.pop('exit_point', None)
+                if tok[0] == 'c' and tok[1] in _NOTE_PATHS and tok[1].islower():
+                    run_end = idx + 1
+                    while run_end < len(toks):
+                        tag, letter = toks[run_end][:2]
+                        if tag != 'c' or letter not in _NOTE_PATHS or not letter.islower():
+                            break
+                        run_end += 1
+                    if run_end > idx + 1:
+                        flow['letter_run'] = (flow['sc'], flow['sh_lat'] + rng.uniform(0.04, 0.18),
+                                              flow['phrase_y'] + flow['y_drift'])
+            elif tok[1] != 'x' and toks[idx - 1][1] != 'd':
+                cx -= fs * 0.024 * min(realism, 1)
+        adv = _draw_token(im, tok, cx + offset * realism, yb, fs, rng, realism, eff_ink_line, slope=slope, gel_style=gel_style, fixed_ink=fixed_ink, flow=flow)
         cx += adv
         if idx < len(toks) - 1:
             nxt = toks[idx + 1]
@@ -3053,7 +3335,7 @@ def _draw_tokens_2d(im, toks, x, y_base, fs, rng, realism, ink_line, slope=0.0, 
             elif (tok[0] == 'c' and nxt[0] == 'c'
                     and str(tok[1]).isalpha() and ord(str(tok[1])) < 128
                     and str(nxt[1]).isalpha() and ord(str(nxt[1])) < 128):
-                cx -= fs * 0.015
+                cx += fs * (0.075 if is_zx and tok[1] == 'd' else (0.01 if is_zx else -0.015))
             elif (tok[0] == 'c' and nxt[0] == 'c'
                     and str(tok[1]).isalnum() and ord(str(tok[1])) < 128
                     and str(nxt[1]).isalnum() and ord(str(nxt[1])) < 128):
@@ -3061,14 +3343,17 @@ def _draw_tokens_2d(im, toks, x, y_base, fs, rng, realism, ink_line, slope=0.0, 
             else:
                 if is_zx and realism > 0:
                     if tok[0] == 'c' and nxt[0] == 'c' and _is_cjk(str(tok[1])) and _is_cjk(str(nxt[1])):
-                        cx += rng.uniform(-2.2, 2.6) * realism
+                        cx += rng.uniform(-0.035, 0.060) * fs * realism
                     else:
                         cx += gap * rng.uniform(0.55, 1.85)
                     if tok[0] == 'c' and str(tok[1]) in ('，', ',', '。', '：', ':', '=', '→') and rng.random() < 0.62:
-                        cx += rng.uniform(8.0, 24.0) * realism
+                        cx += rng.uniform(1.0, 4.0 if notebook else 10.0) * realism
                 else:
                     cx += gap * (rng.uniform(0.85, 1.15) if realism > 0 else 1.0)
-    return cx - x
+    if flow is not None:
+        flow.pop('letter_run', None)
+        flow.pop('exit_point', None)
+    return cx - x + offset * realism
 
 
 _CJK_SLIP_PAIRS = {
@@ -3152,6 +3437,60 @@ def _find_slip_candidates(row):
     return cands
 
 
+def _note_slips(row):
+    """只在有明确混淆关系的词、系数或二元运算处模拟误笔。"""
+    plain = ''.join(v if k == 'c' else '−' if k == 'm' else ' ' for k, v, *_ in row)
+    if len(plain) != len(row):
+        return
+    if (not plain or _is_header_line(plain) or plain.startswith(('答案', '答：', '结论', '故原式', '综上', '因此', '故得'))
+            or plain.replace(' ', '').rstrip('。；.').endswith(('+C', '+c'))):
+        return
+    # 每一项和原 token 一一对应，复合分式、根号和上下限内部不插笔。
+    for i, token in enumerate(row):
+        if token[0] not in ('c', 'm'):
+            continue
+        ch = plain[i]
+        left, right = plain[:i].rstrip(), plain[i+1:].lstrip()
+        if ch in '+−-' and left and right and left[-1] not in '(（=+−-,' and right[0] not in '）)=':
+            if any(t[0] in ('frac', 'i', 'lim') or t[:2] == ('c', '=') for t in row[:i]):
+                yield i, '−' if ch == '+' else '+', 4
+        if ch in '2345' and i+1 < len(row) and plain[i+1] in 'xtynu' and not plain[i-1:i].isdigit():
+            yield i, '2' if ch != '2' else '3', 5
+        if ch in 'xtynu' and plain[i+1:i+2] in ('²', '³'):
+            yield i, ch + ('²' if plain[i+1] == '³' else '³'), 5
+        for word in ('sin', 'cos', 'tan', 'cot', 'dx', 'dt', 'du'):
+            if plain.startswith(word, i) and not (i and plain[i-1].isascii() and plain[i-1].isalpha()):
+                yield i, _ASCII_SLIP_PAIRS[word][0], 3
+        if plain.startswith(('递增', '递减', '极大', '极小', '最大', '最小'), i):
+            yield i, plain[i] + {'增':'减','减':'增','大':'小','小':'大'}[plain[i+1]], 2
+
+
+def _place_note_slips(refs, fs, rng, mode):
+    # 只插入被划掉的误笔，正确一项始终沿用原始 token，保持公式归属及字号。
+    quota = 1 if mode == 'low' else 2 if mode == 'high' else (
+        1 if len(refs) < 12 else 2 if len(refs) >= 24 else rng.choices((1, 2), (0.4, 0.6))[0])
+    choices = []
+    for setter, row, width, idx in refs:
+        if len(row) < 3:
+            continue
+        room = width - _measure_tokens_2d(row, fs)[0]
+        for pos, wrong, weight in _note_slips(row):
+            tokens = _tokenize_line_2d(wrong, fs, rng, gel_style=True, compact_frac=True, allow_scribble=False)
+            ww, _, _ = _measure_tokens_2d(tokens, fs)
+            extra = max(0.62 * fs, ww) + 0.52 * fs
+            if extra + fs * (1.4 if width < 20 * fs else 3.6) > room:
+                continue
+            choices.append((idx, setter, row, pos, wrong, tokens, extra, weight))
+    for _ in range(quota):
+        if not choices:
+            break
+        idx, setter, row, pos, wrong, tokens, extra, _weight = rng.choices(
+            choices, weights=[item[-1] for item in choices])[0]
+        mark = ('note_slip', (wrong, tokens), None, (extra, fs * 0.84, fs * 0.12))
+        setter(row[:pos] + [mark] + row[pos:])
+        choices = [item for item in choices if abs(item[0] - idx) >= 3 and item[4] != wrong]
+
+
 def _apply_page_corrections(page_items, fs, rng, full_w, col_w, gel_style=True):
     """按页精准控制 1~2 处真实「写错→涂掉→上方修正 / 行内重写」；off 时严格 0 处。"""
     lvl = _effective_scribble_level()
@@ -3175,6 +3514,10 @@ def _apply_page_corrections(page_items, fs, rng, full_w, col_w, gel_style=True):
             def _mk_full_setter(p_items=page_items, idx=ii, it=item):
                 return lambda nr: p_items.__setitem__(idx, (it[0], nr) + it[2:])
             row_refs.append((_mk_full_setter(), r, full_w, len(row_refs)))
+
+    if _is_zx_style():
+        _place_note_slips(row_refs, fs, rng, sm)
+        return
 
     # 决定本页涂改配额：low->1, high->2, auto->短页1处 / 常规页1~2处
     if lvl == 1:
@@ -3365,6 +3708,14 @@ def _tokenize_line_2d(s, fs, rng, gel_style=True, compact_frac=False, allow_scri
             num_start_tok = pop_idx + 1
             while pop_idx >= 0:
                 tk = row[pop_idx]
+                # |x−1|/y 整体作分子，而 |1/y−1| 的左竖线留在分式外。
+                if tk[0] == 'c' and tk[1] == '|':
+                    bars = [k for k in range(pop_idx) if row[k][:2] == ('c', '|')]
+                    if len(bars) % 2 == 0:
+                        break
+                    num_start_tok = bars[-1]
+                    pop_idx = num_start_tok - 1
+                    continue
                 if tk[0] == 'c' and tk[1] in (')', ']'):
                     close_c = tk[1]
                     open_c = '(' if close_c == ')' else '['
@@ -3399,7 +3750,7 @@ def _tokenize_line_2d(s, fs, rng, gel_style=True, compact_frac=False, allow_scri
                     break
                 if tk[0] == 'c' and (tk[1] in _FRAC_STOP_CH or tk[1] in ('(', '[') or _is_cjk(tk[1])):
                     break
-                if tk[0] == 'm':
+                if tk[0] in ('m', 'i'):
                     break
                 num_start_tok = pop_idx
                 pop_idx -= 1
@@ -3432,7 +3783,7 @@ def _tokenize_line_2d(s, fs, rng, gel_style=True, compact_frac=False, allow_scri
                 k = j
                 while k < n:
                     ck = s[k]
-                    if ck in '=+-−–,，。；：≤≥≠<>)]}·!！?？|' or _is_cjk(ck):
+                    if ck in '→←↔⇒⇔=+-−–,，。；：≤≥≠<>)]}·!！?？|' or _is_cjk(ck):
                         break
                     if ck == '(':
                         _, k = _read_group(s, k)
@@ -3451,6 +3802,10 @@ def _tokenize_line_2d(s, fs, rng, gel_style=True, compact_frac=False, allow_scri
                     k += 1
                 den_end = k
 
+            # 积分式中紧接分母的微分项属于被积式外层。
+            if num_start_tok and row[num_start_tok-1][0] == 'i' and den_end - den_start > 2:
+                if s[den_end-2:den_end] in ('dx', 'du', 'dt', 'dy', 'dz'):
+                    den_end -= 2
             num_raw = _strip_outer_parens(s[spans[num_start_tok][0]:spans[num_end_tok][1]]) if num_start_tok <= num_end_tok else ''
             den_raw = _strip_outer_parens(s[den_start:den_end]) if den_end > den_start else ''
             if (num_raw and den_raw
@@ -3469,13 +3824,13 @@ def _tokenize_line_2d(s, fs, rng, gel_style=True, compact_frac=False, allow_scri
                 asc = fs * 0.43 + nasc + ndesc
                 desc = max(fs * 0.24, dasc + ddesc - fs * 0.21)
                 payload = (sub_fs, num_toks, den_toks, nw, nasc, ndesc, dw, dasc, ddesc, w)
-                row.append(('frac', payload, None, (w, asc, desc)))
+                row.append(('frac', payload, None, (w + (fs * 0.12 if gel_style and _is_zx_style() else 0), asc, desc)))
                 spans.append((span_start, den_end))
                 i = den_end
                 continue
 
-        if ch in ('−', '–'):
-            row.append(('m', None, None, (fs * 0.50, fs * 0.52, fs * 0.05)))
+        if ch in ('−', '-', '–'):
+            row.append(('m', None, None, (fs * (0.70 if gel_style and _is_zx_style() else 0.50), fs * 0.52, fs * 0.05)))
             spans.append((i, i + 1))
             i += 1
             continue
@@ -3844,6 +4199,10 @@ def _apply_written_ink_physics(paper_rgb, arr_f, back_rgba=None, rng=None, reali
         arr_f[:, :, 3] *= poly_mask
 
     # 2. 宿主照片原生相机分辨率 + 光学 PSF 匹配（只作用在墨迹层，背景保持原样锐利）
+    if _is_zx_style() and realism > 0:
+        # 保住细小上标和收笔，避免缩小再放大造成墨边发灰。
+        native_scale = max(native_scale, 0.92)
+        lens_psf = max(lens_psf, 0.38)
     if realism > 0 and native_scale < 0.99:
         nw = max(32, int(round(W * native_scale)))
         nh = max(32, int(round(H * native_scale)))
@@ -3975,7 +4334,7 @@ def _composite_photo(paper_rgb, front_rgba, back_rgba=None, rng=None, realism=1.
     return _apply_written_ink_physics(
         paper_rgb, arr_f, back_rgba=back_rgba, rng=rng, realism=realism,
         native_scale=0.66, lens_psf=0.28, poly_mask=poly_mask,
-        bleed_strength=0.095, ink_refl_base=0.148, veil_floor=8.5,
+        bleed_strength=0.135, ink_refl_base=0.136, veil_floor=8.5,
         veil_gain=0.045, grain_pass=0.54, jpeg_q=85,
         fa_boost=1.12, fa_cap=0.91, fa_gamma=0.98,
     )
@@ -3998,7 +4357,7 @@ def _wrap_tokens_2d(row, max_w, fs):
             # 查找最后一次出现的 '=' / '≤' / '≥' / '，'（避开太靠前位置）
             split_at = -1
             for k in range(len(buf) - 1, max(1, len(buf) // 3), -1):
-                if buf[k][0] == 'c' and buf[k][1] in ('=', '≤', '≥', '→'):
+                if buf[k][0] == 'm' or (buf[k][0] == 'c' and buf[k][1] in ('=', '≤', '≥', '→', '+')):
                     split_at = k
                     break
             if split_at > 0:
@@ -4033,11 +4392,8 @@ def _wrap_tokens_2d(row, max_w, fs):
 
 
 def _is_subproblem_start(line):
-    s = line.lstrip('\u3000 ').strip()
-    return (
-        s.startswith(('（1）', '（2）', '（3）', '（4）', '（5）', '（6）',
-                      '(1)', '(2)', '(3)', '(4)', '(5)', '(6)'))
-    )
+    import re
+    return re.match(r'^(?:（[0-9]{1,3}）|[(][0-9]{1,3}[)])', line.lstrip()) is not None
 
 
 def _is_header_line(line):
@@ -4063,11 +4419,33 @@ def _group_homework_blocks(lines_in):
     return blocks
 
 
+def _notebook_column(rows, col_x, start_y, width, fs, rng, realism):
+    """分题确定起笔和缩进。只在行间分配余量，不改变整栏的计划高度。"""
+    r = min(1.0, max(0.0, realism)) if _is_zx_style() else 0
+    anchor = rng.uniform(-0.08, 0.92) * fs * r
+    indent = rng.uniform(-0.08, 0.66) * fs * r
+    drift = 0
+    cy = start_y
+    for i, row in enumerate(rows):
+        w, asc, desc = _measure_tokens_2d(row, fs)
+        if _is_zx_style():
+            drift = 0.64 * drift + rng.uniform(-0.22, 0.22) * fs * r
+            inset = anchor + drift + (indent if row and row[0][:2] == ('c', '=') else 0)
+            lx = col_x + min(max(-fs * 0.20, inset), max(0, width - w - fs))
+        else:
+            lx = col_x + _zx_line_indent(row, rng, realism, is_col=True)
+        step = max(fs * 1.49, asc + desc + fs * 0.30)
+        slack = min(0.24 * fs, (step - asc - desc) * 0.52)
+        shift = rng.uniform(-0.32, 0.50) * slack * r if i else 0
+        yield row, lx, cy + asc + shift
+        cy += step
+
+
 def _render_spiral_natural(text, font_size, realism, seed):
     """真实实拍空白活页本 + 自然手写作业排版 + 2D 数学公式 + 透字 + 相机光学输出。"""
     rng = random.Random(seed)
     spec = PAPER_SPECS['spiral_blank']
-    fs = int(font_size or spec['fs'])
+    fs = int(font_size or (26 if _is_zx_style() else spec['fs']))
     W, H = SPIRAL_W, SPIRAL_H
 
     lines_in = [ln.rstrip() for ln in (text or '').replace('\r\n', '\n').split('\n')]
@@ -4092,7 +4470,7 @@ def _render_spiral_natural(text, font_size, realism, seed):
         tot = 0.0
         for r in rows:
             _w, asc, desc = _measure_tokens_2d(r, fs)
-            tot += max(fs * 1.32, asc + desc + fs * 0.22)
+            tot += max(fs * 1.49, asc + desc + fs * 0.30)
         return tot
 
     def _new_page_state(p_idx):
@@ -4120,8 +4498,10 @@ def _render_spiral_natural(text, font_size, realism, seed):
         safe_x0 = max(x0_cur, x0_low)
         safe_x1 = min(x1_cur, x1_low)
         full_w = max(260, int(safe_x1 - safe_x0))
-        col_gap = 22
+        cur_page['full_w'] = full_w
+        col_gap = max(22, int(fs * 1.1))
         col_w = int((full_w - col_gap) * 0.49)
+        cur_page['col_w'] = min(col_w, cur_page.get('col_w', col_w))
 
         # 检查是否可与下一块并排双栏
         paired = False
@@ -4153,13 +4533,19 @@ def _render_spiral_natural(text, font_size, realism, seed):
 
         # 单块通栏放置，必要时跨页逐行流式分页
         rows = _layout_block_for_width(b1, full_w)
+        if (b1['is_hdr'] and cur_page['items'] and bi + 1 < len(block_toks)
+                and cur_page['y'] + _rows_height(rows) + fs * 3 > cur_page['by1']):
+            pages_plan.append(cur_page)
+            pi += 1
+            cur_page = _new_page_state(pi)
+            continue
         if b1['is_hdr'] and cur_page['items']:
             cur_page['y'] += fs * 0.32
         ri = 0
         while ri < len(rows):
             r = rows[ri]
             _w, asc, desc = _measure_tokens_2d(r, fs)
-            lh = max(fs * 1.32, asc + desc + fs * 0.22)
+            lh = max(fs * 1.49, asc + desc + fs * 0.30)
             if cur_page['y'] + asc + desc > cur_page['by1'] and cur_page['items']:
                 pages_plan.append(cur_page)
                 pi += 1
@@ -4167,10 +4553,7 @@ def _render_spiral_natural(text, font_size, realism, seed):
                 # 换页后按新页宽度重新排剩余行
                 x0_n, x1_n = _page_bounds(cur_page['tpl'], cur_page['y'])
                 new_w = max(260, int(x1_n - x0_n))
-                rem_toks = []
-                for rr in rows[ri:]:
-                    rem_toks.extend(rr)
-                rows = _wrap_tokens_2d(rem_toks, new_w, fs)
+                rows = [part for rr in rows[ri:] for part in _wrap_tokens_2d(rr, new_w, fs)]
                 ri = 0
                 continue
             x0_r, _ = _page_bounds(cur_page['tpl'], cur_page['y'])
@@ -4186,20 +4569,16 @@ def _render_spiral_natural(text, font_size, realism, seed):
     # 先把每页正面笔迹全部画在透明 RGBA ink_layer 上，便于生成背面透字并统一相机合成
     ink_layers = []
     for p_info in pages_plan:
-        _apply_page_corrections(p_info['items'], fs, rng, full_w, col_w, gel_style=True)
+        _apply_page_corrections(p_info['items'], fs, rng, p_info.get('full_w', full_w), p_info.get('col_w', col_w), gel_style=True)
         tpl = p_info['tpl']
         ptilt = tpl.get('page_tilt', 0.0)
         ink_im = Image.new('RGBA', (W, H), (0, 0, 0, 0))
         for item in p_info['items']:
             if item[0] == 'col':
                 _, rows, col_x, start_y = item
-                cy = start_y
-                for r in rows:
-                    _w, asc, desc = _measure_tokens_2d(r, fs)
-                    yb = cy + asc
-                    lx = col_x + _zx_line_indent(r, rng, realism, is_col=True)
+                for r, lx, yb in _notebook_column(rows, col_x, start_y, p_info['col_w'], fs, rng, realism):
                     wave = {
-                        'x0': lx,
+                        'x0': lx, 'notebook': True,
                         'tilt': ptilt + rng.uniform(-0.009, 0.009) * realism,
                         'amp': rng.uniform(1.2, 2.8) * realism,
                         'freq': rng.uniform(1.3, 2.2),
@@ -4208,13 +4587,14 @@ def _render_spiral_natural(text, font_size, realism, seed):
                     ink_line = rng.gauss(0, 5.0) * realism
                     _draw_tokens_2d(ink_im, r, lx, yb, fs, rng, realism, ink_line, slope=ptilt, gel_style=True, wave=wave)
                     _maybe_scribble_row(ink_im, r, lx, yb, fs, rng, realism, gel_style=True)
-                    cy += max(fs * 1.32, asc + desc + fs * 0.22) * (rng.uniform(0.86, 1.22) if _is_zx_style() else 1.0)
             else:
                 _, r, rx, ry, asc, desc = item
                 yb = ry + asc
-                lx = rx + _zx_line_indent(r, rng, realism, is_col=False)
+                inset = _zx_line_indent(r, rng, realism, is_col=False)
+                room = p_info.get('full_w', full_w) - _measure_tokens_2d(r, fs)[0]
+                lx = rx + min(inset, max(0, room - 1.5 * fs))
                 wave = {
-                    'x0': lx,
+                    'x0': lx, 'notebook': True,
                     'tilt': ptilt + rng.uniform(-0.008, 0.008) * realism,
                     'amp': rng.uniform(1.5, 3.4) * realism,
                     'freq': rng.uniform(1.2, 2.0),
@@ -4351,7 +4731,7 @@ def _composite_desk_photo(paper_rgb, front_log_rgba, back_log_rgba, tpl, poly_ma
     return _apply_written_ink_physics(
         paper_rgb, front_w, back_rgba=None, rng=rng, realism=realism,
         native_scale=0.86, lens_psf=0.16, poly_mask=poly_mask,
-        bleed_strength=0.115, ink_refl_base=0.142, veil_floor=6.8,
+        bleed_strength=0.165, ink_refl_base=0.127, veil_floor=6.8,
         veil_gain=0.040, grain_pass=0.48, jpeg_q=86,
         pre_warped_back_alpha=pre_back_a,
         fa_boost=1.14, fa_cap=0.92, fa_gamma=0.98,
@@ -4362,7 +4742,7 @@ def _render_desk_natural(text, font_size, realism, seed):
     """实拍宿舍桌面活页本全场景 + 3D 透视投影 + 2D 数学公式 + 智能双栏排版。"""
     rng = random.Random(seed)
     spec = PAPER_SPECS['desk_photo']
-    fs = int(font_size or spec['fs'])
+    fs = int(font_size or (28 if _is_zx_style() else spec['fs']))
 
     lines_in = [ln.rstrip() for ln in (text or '').replace('\r\n', '\n').split('\n')]
     blocks = _group_homework_blocks(lines_in)
@@ -4385,7 +4765,7 @@ def _render_desk_natural(text, font_size, realism, seed):
         tot = 0.0
         for r in rows:
             _w, asc, desc = _measure_tokens_2d(r, fs)
-            tot += max(fs * 1.32, asc + desc + fs * 0.22)
+            tot += max(fs * 1.49, asc + desc + fs * 0.30)
         return tot
 
     def _new_page_state(p_idx):
@@ -4406,8 +4786,10 @@ def _render_desk_natural(text, font_size, realism, seed):
     while bi < len(block_toks):
         b1 = block_toks[bi]
         full_w = max(260, int(cur_page['x1'] - cur_page['x0']))
-        col_gap = 22
+        cur_page['full_w'] = full_w
+        col_gap = max(22, int(fs * 1.1))
         col_w = int((full_w - col_gap) * 0.49)
+        cur_page['col_w'] = min(col_w, cur_page.get('col_w', col_w))
 
         paired = False
         if (bi + 1 < len(block_toks)
@@ -4436,22 +4818,25 @@ def _render_desk_natural(text, font_size, realism, seed):
             continue
 
         rows = _layout_block_for_width(b1, full_w)
+        if (b1['is_hdr'] and cur_page['items'] and bi + 1 < len(block_toks)
+                and cur_page['y'] + _rows_height(rows) + fs * 3 > cur_page['by1']):
+            pages_plan.append(cur_page)
+            pi += 1
+            cur_page = _new_page_state(pi)
+            continue
         if b1['is_hdr'] and cur_page['items']:
             cur_page['y'] += fs * 0.30
         ri = 0
         while ri < len(rows):
             r = rows[ri]
             _w, asc, desc = _measure_tokens_2d(r, fs)
-            lh = max(fs * 1.32, asc + desc + fs * 0.22)
+            lh = max(fs * 1.49, asc + desc + fs * 0.30)
             if cur_page['y'] + asc + desc > cur_page['by1'] and cur_page['items']:
                 pages_plan.append(cur_page)
                 pi += 1
                 cur_page = _new_page_state(pi)
                 new_w = max(260, int(cur_page['x1'] - cur_page['x0']))
-                rem_toks = []
-                for rr in rows[ri:]:
-                    rem_toks.extend(rr)
-                rows = _wrap_tokens_2d(rem_toks, new_w, fs)
+                rows = [part for rr in rows[ri:] for part in _wrap_tokens_2d(rr, new_w, fs)]
                 ri = 0
                 continue
             cur_page['items'].append(('row', r, cur_page['x0'], cur_page['y'], asc, desc))
@@ -4466,18 +4851,14 @@ def _render_desk_natural(text, font_size, realism, seed):
     # 在每页专属逻辑画布 (lw, lh) 上绘制扁平清晰手写墨迹
     ink_layers = []
     for p_info in pages_plan:
-        _apply_page_corrections(p_info['items'], fs, rng, full_w, col_w, gel_style=True)
+        _apply_page_corrections(p_info['items'], fs, rng, p_info.get('full_w', full_w), p_info.get('col_w', col_w), gel_style=True)
         ink_im = Image.new('RGBA', (p_info['lw'], p_info['lh']), (0, 0, 0, 0))
         for item in p_info['items']:
             if item[0] == 'col':
                 _, rows, col_x, start_y = item
-                cy = start_y
-                for r in rows:
-                    _w, asc, desc = _measure_tokens_2d(r, fs)
-                    yb = cy + asc
-                    lx = col_x + _zx_line_indent(r, rng, realism, is_col=True)
+                for r, lx, yb in _notebook_column(rows, col_x, start_y, p_info['col_w'], fs, rng, realism):
                     wave = {
-                        'x0': lx,
+                        'x0': lx, 'notebook': True,
                         'tilt': rng.uniform(-0.009, 0.009) * realism,
                         'amp': rng.uniform(1.2, 2.8) * realism,
                         'freq': rng.uniform(1.3, 2.2),
@@ -4486,13 +4867,14 @@ def _render_desk_natural(text, font_size, realism, seed):
                     ink_line = rng.gauss(0, 5.0) * realism
                     _draw_tokens_2d(ink_im, r, lx, yb, fs, rng, realism, ink_line, slope=0.0, gel_style=True, wave=wave)
                     _maybe_scribble_row(ink_im, r, lx, yb, fs, rng, realism, gel_style=True)
-                    cy += max(fs * 1.32, asc + desc + fs * 0.22) * (rng.uniform(0.86, 1.22) if _is_zx_style() else 1.0)
             else:
                 _, r, rx, ry, asc, desc = item
                 yb = ry + asc
-                lx = rx + _zx_line_indent(r, rng, realism, is_col=False)
+                inset = _zx_line_indent(r, rng, realism, is_col=False)
+                room = p_info.get('full_w', full_w) - _measure_tokens_2d(r, fs)[0]
+                lx = rx + min(inset, max(0, room - 1.5 * fs))
                 wave = {
-                    'x0': lx,
+                    'x0': lx, 'notebook': True,
                     'tilt': rng.uniform(-0.008, 0.008) * realism,
                     'amp': rng.uniform(1.5, 3.4) * realism,
                     'freq': rng.uniform(1.2, 2.0),
